@@ -35,21 +35,32 @@ for (const [label, config] of [
   ['wildcard package', { [KEY]: entry([{ ...android, package_name: '*' }]) }],
   ['missing endpoint permissions', { [KEY]: { apps: [android] } }],
   ['a user-level report grant without its settings', { [KEY]: entry([android], { endpoints: ['GET /maxReport', 'GET /max/userAdRevenueReport'] }) }],
-  ['a mediation read grant', { [KEY]: entry([android], { endpoints: ['GET /mediation/v1/ad_units'] }) }],
-  ['an ad-unit write grant', { [KEY]: entry([android], { endpoints: ['POST /mediation/v1/ad_unit/{id}'] }) }],
+  ['an unlisted mediation grant', { [KEY]: entry([android], { endpoints: ['GET /mediation/v1/applications'] }) }],
+  ['a literal ad-unit grant', { [KEY]: entry([android], { endpoints: ['POST /mediation/v1/ad_unit/0123456789abcdef'] }) }],
+  ['a mediation POST on the list route', { [KEY]: entry([android], { endpoints: ['POST /mediation/v1/ad_units'] }) }],
   ['another reporting path', { [KEY]: entry([android], { endpoints: ['GET /newReportingApi'] }) }],
   ['a POST report grant', { [KEY]: entry([android], { endpoints: ['POST /maxReport'] }) }],
-  ['a mediation rate limit', { [KEY]: entry([android], { rate_limits: { mediation: { requests: 5, window_seconds: 60 } } }) }],
+  ['a zero mediation quota', { [KEY]: entry([android], { rate_limits: { mediation: { requests: 0, window_seconds: 60 } } }) }],
   ['a store_id app field', { [KEY]: entry([{ ...ios, store_id: '12345' }]) }],
   ['invalid expiry', { [KEY]: entry([android], { expires_at: 'tomorrow' }) }],
   ['zero quota', { [KEY]: entry([android], { rate_limits: { reporting: { requests: 0, window_seconds: 60 } } }) }],
 ]) test(`configuration rejects ${label}`, () => assert.throws(() => validateAccessKeys(config)));
 
-test('requires only the Report Key, refuses a Management Key and keeps proxy keys independent', () => {
-  for (const options of [{ reportKey: '' }, { reportKey: undefined }, { reportKey: KEY }, { reportKey: ' report ' }, { managementKey: 'management' }]) {
+test('requires the Report Key, checks an optional Management Key and keeps proxy keys independent', () => {
+  for (const options of [{ reportKey: '' }, { reportKey: undefined }, { reportKey: KEY }, { reportKey: ' report ' },
+    { managementKey: '' }, { managementKey: ' management ' }, { managementKey: KEY }]) {
     assert.throws(() => createProxy({ accessKeys: { [KEY]: entry() }, reportKey: 'report', ...options }));
   }
   assert.doesNotThrow(() => createProxy({ accessKeys: { [KEY]: entry() }, reportKey: 'report' }));
+  assert.doesNotThrow(() => createProxy({ accessKeys: { [KEY]: entry() }, reportKey: 'report', managementKey: 'management' }));
+});
+
+test('mediation grants need the Management Key at load and at reload', () => {
+  const mediation = { [KEY]: entry([android], { endpoints: ['GET /maxReport', 'GET /mediation/v1/ad_units'] }) };
+  assert.doesNotThrow(() => validateAccessKeys(mediation));
+  assert.throws(() => createProxy({ accessKeys: mediation, reportKey: 'report' }), /Management Key/);
+  assert.throws(() => createProxy({ accessKeys: { [KEY]: entry() }, reportKey: 'report' }).replaceAccessKeys(mediation), /Management Key/);
+  assert.doesNotThrow(() => createProxy({ accessKeys: mediation, reportKey: 'report', managementKey: 'management' }));
 });
 
 test('health is unauthenticated, mounted under the constant base prefix', async t => {

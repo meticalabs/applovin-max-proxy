@@ -51,21 +51,23 @@ test('CLI atomically reloads access on SIGHUP and keeps secrets out of parse err
   assert.ok(!chunks.join('').includes('test-report-credential'));
 });
 
-test('CLI refuses to start while a Management Key is present', { timeout: 10000 }, async t => {
-  const directory = await mkdtemp(join(tmpdir(), 'max-wrapper-cli-'));
-  t.after(() => rm(directory, { recursive: true, force: true }));
-  const path = join(directory, 'access-keys.json');
-  await writeFile(path, JSON.stringify({ 'client-proxy-key-0123456789abcdef': entry }), { mode: 0o600 });
-  const child = spawn(process.execPath, [fileURLToPath(new URL('../server.js', import.meta.url))], {
-    env: { PATH: process.env.PATH, APPLOVIN_REPORT_KEY: 'test-report-credential', APPLOVIN_MANAGEMENT_KEY: 'test-management-credential',
-      ACCESS_KEYS_FILE: path, PORT: '0', HOST: '127.0.0.1' }, stdio: ['ignore', 'pipe', 'pipe'],
+for (const [label, managementKey] of [['is absent', undefined], ['is empty', '']]) {
+  test(`CLI refuses mediation grants when the Management Key ${label}`, { timeout: 10000 }, async t => {
+    const directory = await mkdtemp(join(tmpdir(), 'max-wrapper-cli-'));
+    t.after(() => rm(directory, { recursive: true, force: true }));
+    const path = join(directory, 'access-keys.json');
+    const mediation = { ...entry, endpoints: ['GET /maxReport', 'GET /mediation/v1/ad_units'] };
+    await writeFile(path, JSON.stringify({ 'client-proxy-key-0123456789abcdef': mediation }), { mode: 0o600 });
+    const env = { PATH: process.env.PATH, APPLOVIN_REPORT_KEY: 'test-report-credential', ACCESS_KEYS_FILE: path, PORT: '0', HOST: '127.0.0.1' };
+    if (managementKey !== undefined) env.APPLOVIN_MANAGEMENT_KEY = managementKey;
+    const child = spawn(process.execPath, [fileURLToPath(new URL('../server.js', import.meta.url))], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+    let output = '';
+    child.stdout.on('data', chunk => { output += chunk; });
+    child.stderr.on('data', chunk => { output += chunk; });
+    const [code] = await once(child, 'exit');
+    assert.equal(code, 1);
+    assert.match(output, /Startup failed/);
+    assert.ok(!output.includes('Listening'));
+    assert.ok(!output.includes('test-report-credential'));
   });
-  let output = '';
-  child.stdout.on('data', chunk => { output += chunk; });
-  child.stderr.on('data', chunk => { output += chunk; });
-  const [code] = await once(child, 'exit');
-  assert.equal(code, 1);
-  assert.match(output, /remove APPLOVIN_MANAGEMENT_KEY/);
-  assert.ok(!output.includes('Listening'));
-  assert.ok(!output.includes('test-management-credential') && !output.includes('test-report-credential'));
-});
+}
