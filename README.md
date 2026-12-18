@@ -115,6 +115,7 @@ The four `/mediation/v1/` routes forward to AppLovin's Ad Unit Management API at
 ```json
 {
   "replace-with-a-random-proxy-key": {
+    "label": "metica-smartfloor",
     "apps": [{ "platform": "android", "package_name": "com.example.game" }],
     "endpoints": [
       "GET /maxReport",
@@ -131,20 +132,39 @@ The four `/mediation/v1/` routes forward to AppLovin's Ad Unit Management API at
 }
 ```
 
-`{id}` is written literally in the grant and stands for any ad unit ID (8 to 64 letters and digits). Other mediation paths and methods, including ones AppLovin offers, return `403` without contacting AppLovin.
+`{id}` is written literally in the grant and stands for any ad unit ID (8 to 64 letters and digits). Other mediation paths and methods, including ones AppLovin offers, return `403` without contacting AppLovin. `label` (optional, up to 64 letters, digits, spaces, dots, dashes or underscores) names the key in the audit log.
+
+**What the grants allow.** The Management Key can change every ad unit in your AppLovin account. The proxy limits a key to the ad units of its own apps, but within those, `POST /mediation/v1/ad_unit/{id}` is not limited to bid floors: the caller can change anything AppLovin's update accepts, such as the name, `disabled`, network ad unit IDs, frequency capping and segments. The proxy does not restrict which fields an update may change, because AppLovin requires the complete configuration of each changed network and adds fields over time. Grant the POST route only to consumers you trust with the whole configuration of those ad units. AppLovin answers an update with the full ad unit, including `ad_network_settings` and `bid_floors`, and the proxy returns that answer, so a key with only the POST grant can also read the ad units it can update.
 
 Scope works on the key's platform/package-name pairs, as for reports:
 
 - `GET /mediation/v1/ad_units` returns AppLovin's JSON array without the ad units of other apps (or without `platform`/`package_name`). If nothing is removed, the body is unchanged. A response that is not a JSON array returns `502`.
 - For the `{id}` routes, the proxy first reads the ad unit's summary from AppLovin (`GET /mediation/v1/ad_unit/{id}` without parameters) to find its app. An ad unit of another app returns `403` and the actual request is not sent. AppLovin's own answer to that lookup, for example `404` for an unknown ad unit, is returned as it is. Each `{id}` request therefore makes two AppLovin requests.
+- `limit` and `offset` on `GET /mediation/v1/ad_units` return `400`. AppLovin documents no paging for this list, and filtering a page could return a short or empty page before the list ends, which would stop a client early.
 
 Query parameters, such as `fields=ad_network_settings,bid_floors`, are forwarded exactly as sent, without `api_key`. Note that AppLovin returns only an ad unit's summary unless `fields` is given.
 
-`POST /mediation/v1/ad_unit/{id}` forwards the request body byte for byte, with the caller's `Content-Type` (default `application/json`). The body is not validated: AppLovin requires the complete configuration of each ad network that changes, and its fields evolve. A malformed body is forwarded, and AppLovin's error is returned. Bodies larger than `MAX_REQUEST_BYTES` return `413`.
+`POST /mediation/v1/ad_unit/{id}` forwards the request body byte for byte, with the caller's `Content-Type` (default `application/json`). Its contents are not checked against a schema, except for the fields that say which ad unit and app it is for:
+
+- The body must be one JSON object; otherwise `400`.
+- If it has a top-level `id`, `platform` or `package_name`, they must name the ad unit in the path and its app; otherwise `403`. Without them, the path decides.
+- A top-level field given twice (also through an escape such as `\u0069d`), or one of these three spelled differently (`ID`, `Platform`, `package-name`, ...), returns `400`, because AppLovin could read it differently from the proxy.
+
+The body must arrive within the update deadline (`UPSTREAM_UPDATE_TIMEOUT_MS`, default 60 seconds, which also covers the ownership lookup and AppLovin's answer); otherwise `408`. Bodies larger than `MAX_REQUEST_BYTES` return `413`; the proxy discards the rest of the body, up to `UPSTREAM_TIMEOUT_MS`, so the client receives the `413`.
+
+**Retrying updates.** If the update was sent but AppLovin's answer did not arrive (timeout or network failure), the proxy returns `502` with a message that the update may have been applied. Read the ad unit back before retrying. There are no automatic retries.
+
+**Audit log.** Each update request that passes the endpoint grant writes one JSON line to standard output, whether it succeeds or not:
+
+```json
+{"time":"2026-12-18T10:00:00.000Z","event":"ad_unit_update","key":"metica-smartfloor","ad_unit_id":"0123456789abcdef","app":"android/com.example.game","status":200,"upstream_status":200,"body_sha256":"…"}
+```
+
+`key` is the entry's `label`, or `key-` and the first 12 hex digits of the key's SHA-256 if there is none. `app` is the owning app from the lookup, `status` the status sent to the caller (`null` if the client disconnected first), `upstream_status` AppLovin's status for the update (`null` if it was not sent or not answered), and `body_sha256` the SHA-256 of the request body. The body itself, the proxy key and the AppLovin keys are never logged. Reads are not audited.
 
 AppLovin's statuses, bodies, `Content-Type` and `Retry-After` are returned unchanged and without the proxy-error marker, so a `400`, `404` or `429` from AppLovin can be told apart from the proxy's own errors. Responses that would echo either AppLovin key return `502`.
 
-Mediation requests count against the key's own `mediation` quota (default 1000 per hour), separately from `reporting`. AppLovin allows 2,000 mediation requests per hour per account, and the ownership lookups count against it; if several consumers share the account, keep their combined quotas below that.
+Mediation requests count against the key's own `mediation` quota (default 1000 units per hour), separately from `reporting`. A list request costs one unit and an `{id}` request two, one for each AppLovin call, so the units match AppLovin's own count: its limit is 2,000 mediation requests per hour per account. If several consumers share the account, keep their combined `mediation` quotas at or below 2,000.
 
 ## Configure and run
 
@@ -175,7 +195,7 @@ No `npm install` is necessary. The private configuration looks like this:
 }
 ```
 
-Platforms are `android`, `ios` or `fireos`. Package names are literal and case-sensitive. Android permission does not grant iOS permission for the same bundle/package name. `endpoints` may contain `GET /maxReport`, `GET /max/userAdRevenueReport` (only together with a `user_level_report` section, see User-level report) and the four ad unit grants (see Ad unit management); any other entry is rejected. `rate_limits` may set `reporting` and `mediation`. Proxy keys must be at least 32 characters, and unknown fields are rejected. Optionally set `expires_at` to an ISO 8601 timestamp with a timezone.
+Platforms are `android`, `ios` or `fireos`. Package names are literal and case-sensitive. Android permission does not grant iOS permission for the same bundle/package name. `endpoints` may contain `GET /maxReport`, `GET /max/userAdRevenueReport` (only together with a `user_level_report` section, see User-level report) and the four ad unit grants (see Ad unit management); any other entry is rejected. `rate_limits` may set `reporting` and `mediation`. Proxy keys must be at least 32 characters, and unknown fields are rejected. An optional `label` names the key in the audit log. Optionally set `expires_at` to an ISO 8601 timestamp with a timezone.
 
 | Environment variable | Purpose | Default |
 | --- | --- | --- |
@@ -186,6 +206,7 @@ Platforms are `android`, `ios` or `fireos`. Package names are literal and case-s
 | `HOST` | Listen address | `0.0.0.0` |
 | `PORT` | Listen port | `3000` |
 | `UPSTREAM_TIMEOUT_MS` | Total request deadline | `30000` |
+| `UPSTREAM_UPDATE_TIMEOUT_MS` | Total deadline for an ad unit update, including its body | `60000` |
 | `MAX_RESPONSE_BYTES` | Maximum decompressed upstream response for `/maxReport` | `134217728` (128 MiB) |
 | `MAX_USER_LEVEL_BYTES` | Maximum decompressed user-level report file | `33554432` (32 MiB) |
 | `MAX_REQUEST_BYTES` | Maximum ad unit update body | `1048576` (1 MiB) |
@@ -239,10 +260,11 @@ Proxy-originated errors are JSON, with `X-Proxy-Error: 1`:
 
 | Status | Meaning |
 | --- | --- |
-| `400` | Malformed or unsupported query, repeated parameter, missing `package_name`/`platform` columns or duplicate `Api-Key` header |
+| `400` | Malformed or unsupported query, repeated parameter, missing `package_name`/`platform` columns, duplicate `Api-Key` header, `limit`/`offset` on the ad unit list, or an ad unit update that is not one JSON object or repeats or re-spells `id`/`platform`/`package_name` |
 | `401` | Key missing, unknown, revoked or expired; the message distinguishes these |
-| `403` | App pair, method or path outside scope, an ad unit of another app, a user-level platform/application that does not match the configuration, or `aggregated=false` without `impression_columns` |
+| `403` | App pair, method or path outside scope, an ad unit of another app or an update body naming another ad unit or app, a user-level platform/application that does not match the configuration, or `aggregated=false` without `impression_columns` |
 | `404` | Wrong base prefix or unknown reserved operational route |
+| `408` | Ad unit update body not received within `UPSTREAM_UPDATE_TIMEOUT_MS` |
 | `413` | Ad unit update body larger than `MAX_REQUEST_BYTES` |
 | `429` | Local per-key quota exceeded, or another user-level export is running |
 | `502` | Upstream unavailable/timed out, unreadable/unverifiable response, row or ad unit without app identity, user-level link or file that fails its checks, protected credential echo or response buffer limit exceeded |
@@ -263,7 +285,7 @@ docker run --rm -p 127.0.0.1:3000:3000 \
 
 The container runs as the non-root `node` user. Ensure it can read the mounted configuration. The image contains only runtime source and package metadata; private configs and `.env` files are excluded.
 
-Put the service behind HTTPS. Keep the Report Key and Management Key in your secret manager and the access file private. Disable query-string and credential-header logging at ingress: reporting clients may authenticate in the query. The application logs only fixed startup/reload messages, without URLs, request bodies, upstream errors or credentials. Choose response limits and request concurrency appropriate to the report sizes and available memory; use native pagination for large reports, one exact app pair per paginated export (see Authentication and scope).
+Put the service behind HTTPS. Keep the Report Key and Management Key in your secret manager and the access file private. Disable query-string and credential-header logging at ingress: reporting clients may authenticate in the query. The application logs fixed startup/reload messages and one audit line per ad unit update (see Ad unit management), without URLs, request bodies, upstream errors or credentials. Choose response limits and request concurrency appropriate to the report sizes and available memory; use native pagination for large reports, one exact app pair per paginated export (see Authentication and scope).
 
 ## Verification and handover
 

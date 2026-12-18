@@ -71,3 +71,32 @@ for (const [label, managementKey] of [['is absent', undefined], ['is empty', '']
     assert.ok(!output.includes('test-report-credential'));
   });
 }
+
+test('CLI with a Management Key serves mediation grants and never prints either AppLovin key', { timeout: 10000 }, async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'max-wrapper-cli-'));
+  const path = join(directory, 'access-keys.json');
+  const mediation = { ...entry, endpoints: ['GET /maxReport', 'GET /mediation/v1/ad_units'] };
+  await writeFile(path, JSON.stringify({ 'client-proxy-key-0123456789abcdef': mediation }), { mode: 0o600 });
+  const reservation = createServer(); reservation.listen(0, '127.0.0.1'); await once(reservation, 'listening');
+  const port = reservation.address().port; await new Promise(resolve => reservation.close(resolve));
+  const child = spawn(process.execPath, [fileURLToPath(new URL('../server.js', import.meta.url))], {
+    env: { PATH: process.env.PATH, APPLOVIN_REPORT_KEY: 'test-report-credential', APPLOVIN_MANAGEMENT_KEY: 'test-management-credential',
+      ACCESS_KEYS_FILE: path, PORT: String(port), HOST: '127.0.0.1' }, stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let output = '';
+  child.stdout.on('data', chunk => { output += chunk; });
+  child.stderr.on('data', chunk => { output += chunk; });
+  t.after(async () => {
+    if (child.exitCode === null && child.signalCode === null) { const exited = once(child, 'exit'); child.kill('SIGTERM'); await exited; }
+    await rm(directory, { recursive: true, force: true });
+  });
+  const waitFor = async text => { for (let i = 0; i < 60 && !output.includes(text); i++) await new Promise(r => setTimeout(r, 50)); assert.ok(output.includes(text)); };
+  await waitFor('Listening on port');
+  const base = `http://127.0.0.1:${port}`;
+  // Denied locally, so no AppLovin request is made.
+  assert.equal((await fetch(base + '/mediation/v1/ad_unit/0123456789abcdef', { headers: { 'Api-Key': 'client-proxy-key-0123456789abcdef' } })).status, 403);
+  // A rejected reload whose file contains the key must not echo it.
+  await writeFile(path, '{"oops":"test-management-credential" invalid'); child.kill('SIGHUP');
+  await waitFor('Access configuration reload rejected');
+  assert.ok(!output.includes('test-management-credential') && !output.includes('test-report-credential'));
+});

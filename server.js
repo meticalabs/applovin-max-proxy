@@ -1,9 +1,10 @@
+import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { ProxyError, mediationQuery, mediationRoute, pair, parseTarget, quotaLimiter, reportingQuery,
   userLevelQuery, validateAccessKeys } from './lib/policy.js';
-import { adUnitOwner, filterAdUnits, filterResponse, leaksCredential, userLevelCsv, userLevelLink } from './lib/response.js';
+import { adUnitOwner, filterAdUnits, verifyAdUnitUpdate, filterResponse, leaksCredential, userLevelCsv, userLevelLink } from './lib/response.js';
 export { validateAccessKeys } from './lib/policy.js';
 
 // Reporting operations: GET of the MAX revenue report and of the user-level ad revenue report.
@@ -37,9 +38,9 @@ function takeUserLevelSlot(res) {
   return release;
 }
 
-export function createProxy({ accessKeys, reportKey, managementKey, basePath = '', timeoutMs = 30_000,
+export function createProxy({ accessKeys, reportKey, managementKey, basePath = '', timeoutMs = 30_000, updateTimeoutMs = 60_000,
   maxResponseBytes = 128 * 1024 * 1024, maxUserLevelBytes = 32 * 1024 * 1024, maxRequestBytes = 1024 * 1024,
-  fetchImpl = fetch, now = Date.now }) {
+  fetchImpl = fetch, now = Date.now, audit = line => console.log(line) }) {
   const unpadded = value => typeof value === 'string' && value.trim() && value === value.trim();
   if (!unpadded(reportKey)) {
     throw new Error('The AppLovin Report Key must be nonempty and unpadded');
@@ -59,23 +60,37 @@ export function createProxy({ accessKeys, reportKey, managementKey, basePath = '
   };
   let permissions = checkPermissions(accessKeys);
   if (basePath && (!/^\/[A-Za-z0-9_/-]+$/.test(basePath) || basePath.endsWith('/') || basePath.includes('//'))) throw new Error('Invalid BASE_PATH');
-  for (const value of [timeoutMs, maxResponseBytes, maxUserLevelBytes, maxRequestBytes]) {
+  for (const value of [timeoutMs, updateTimeoutMs, maxResponseBytes, maxUserLevelBytes, maxRequestBytes]) {
     if (!Number.isSafeInteger(value) || value < 1) throw new Error('Invalid resource limit');
   }
   const consume = quotaLimiter(now);
 
-  async function readRequest(req, controller) {
-    const chunks = [];
-    let length = 0;
-    for await (const chunk of req) {
-      length += chunk.length;
-      if (length > maxRequestBytes) {
-        controller.abort();
-        throw new ProxyError(413, 'Request body exceeds configured limit');
+  // Reads the request body within the request deadline and size limit. A body that is
+  // too large or too slow is not buffered further.
+  function readRequest(req, signal) {
+    return new Promise((resolve, reject) => {
+      if (Number(req.headers['content-length']) > maxRequestBytes) {
+        return reject(new ProxyError(413, 'Request body exceeds configured limit'));
       }
-      chunks.push(chunk);
-    }
-    return Buffer.concat(chunks);
+      const chunks = [];
+      let length = 0;
+      const cleanup = () => {
+        req.off('data', onData); req.off('end', onEnd); req.off('error', onError);
+        signal.removeEventListener('abort', onAbort);
+      };
+      const fail = error => { cleanup(); chunks.length = 0; reject(error); };
+      const onData = chunk => {
+        length += chunk.length;
+        if (length > maxRequestBytes) return fail(new ProxyError(413, 'Request body exceeds configured limit'));
+        chunks.push(chunk);
+      };
+      const onEnd = () => { cleanup(); resolve(Buffer.concat(chunks)); };
+      const onError = () => fail(new ProxyError(400, 'Request body could not be read'));
+      const onAbort = () => fail(new ProxyError(408, 'Request body not received before the deadline'));
+      if (signal.aborted) return onAbort();
+      req.on('data', onData); req.on('end', onEnd); req.on('error', onError);
+      signal.addEventListener('abort', onAbort, { once: true });
+    });
   }
 
   // Sends an upstream answer as-is: native status, body and content type, no proxy-error marker.
@@ -100,11 +115,18 @@ export function createProxy({ accessKeys, reportKey, managementKey, basePath = '
       headers: { 'Api-Key': managementKey, ...init.headers } });
   }
 
-  async function handleMediation(req, res, { route, permission, clientKey, rawPairs, controller }) {
+  async function handleMediation(req, res, { route, permission, clientKey, rawPairs, controller, update }) {
     const search = mediationQuery(rawPairs);
-    const body = req.method === 'POST' ? await readRequest(req, controller) : undefined;
+    // Filtering removes other apps' units from a page, so a native page could come back
+    // short or empty before the list ends. AppLovin documents no paging for this list.
+    if (route.list && rawPairs.some(([name]) => name === 'limit' || name === 'offset')) {
+      throw new ProxyError(400, 'limit and offset are not supported on the ad unit list');
+    }
+    const body = req.method === 'POST' ? await readRequest(req, controller.signal) : undefined;
+    if (update) update.bodySha256 = body && createHash('sha256').update(body).digest('hex');
     controller.signal.throwIfAborted();
-    res.setHeader('X-RateLimit-Remaining', consume(clientKey, permission.limits.mediation));
+    // An {id} request makes two AppLovin calls (ownership lookup and the request itself).
+    res.setHeader('X-RateLimit-Remaining', consume(clientKey, permission.limits.mediation, route.list ? 1 : 2));
     const scope = { pairs: permission.pairs };
     if (route.list) {
       const response = await mediationFetch(route.upstreamPath, search, controller);
@@ -117,13 +139,19 @@ export function createProxy({ accessKeys, reportKey, managementKey, basePath = '
     const lookup = await mediationFetch(`/mediation/v1/ad_unit/${route.adUnitId}`, '', controller);
     const summary = await readBody(lookup, controller, maxResponseBytes);
     if (!lookup.ok) return relay(res, lookup, summary);
-    if (!scope.pairs.has(pair(adUnitOwner(summary)))) {
+    const owner = adUnitOwner(summary);
+    if (update) update.app = `${owner.platform}/${owner.package_name}`;
+    if (!scope.pairs.has(pair(owner))) {
       throw new ProxyError(403, 'Ad unit outside key scope');
     }
-    const init = req.method === 'POST'
-      ? { method: 'POST', body, headers: { 'Content-Type': req.headers['content-type'] || 'application/json' } }
-      : {};
+    let init = {};
+    if (req.method === 'POST') {
+      verifyAdUnitUpdate(body, route.adUnitId, owner);
+      init = { method: 'POST', body, headers: { 'Content-Type': req.headers['content-type'] || 'application/json' } };
+      update.sent = true;
+    }
     const response = await mediationFetch(route.upstreamPath, search, controller, init);
+    if (update) update.upstreamStatus = response.status;
     return relay(res, response, await readBody(response, controller, maxResponseBytes));
   }
 
@@ -146,14 +174,25 @@ export function createProxy({ accessKeys, reportKey, managementKey, basePath = '
   const server = createServer(async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    let timer = setTimeout(() => controller.abort(), timeoutMs);
     timer.unref();
+    let update = null;
     const disconnected = () => { if (!res.writableFinished) controller.abort(); };
     let releaseUserLevelSlot = null;
     res.on('close', disconnected);
     const sendError = error => {
       if (res.destroyed) return;
-      if (!req.complete) res.setHeader('Connection', 'close');
+      if (error.status === 413 && !req.complete) {
+        // Discard the rest of the body so the client can read the 413 instead of a
+        // broken connection, but only until the request deadline.
+        const stop = setTimeout(() => req.destroy(), timeoutMs);
+        stop.unref();
+        req.once('end', () => clearTimeout(stop));
+        req.once('close', () => clearTimeout(stop));
+        req.resume();
+      } else if (!req.complete) {
+        res.setHeader('Connection', 'close');
+      }
       res.writeHead(error.status, { 'Content-Type': 'application/json', 'X-Proxy-Error': '1', ...error.headers });
       res.end(JSON.stringify({ error: error.message }));
     };
@@ -176,7 +215,14 @@ export function createProxy({ accessKeys, reportKey, managementKey, basePath = '
         if (!route || !permission.endpoints.has(route.grant)) {
           throw new ProxyError(403, 'Endpoint outside key scope');
         }
-        return await handleMediation(req, res, { route, permission, clientKey, rawPairs, controller });
+        if (req.method === 'POST') {
+          // Updates get their own deadline and one audit line each.
+          clearTimeout(timer);
+          timer = setTimeout(() => controller.abort(), updateTimeoutMs);
+          timer.unref();
+          update = { key: permission.label, adUnitId: route.adUnitId, app: null, sent: false, upstreamStatus: null, bodySha256: null };
+        }
+        return await handleMediation(req, res, { route, permission, clientKey, rawPairs, controller, update });
       }
       if (!permission.endpoints.has(`${req.method} ${path}`)) {
         throw new ProxyError(403, 'Endpoint outside key scope');
@@ -244,10 +290,20 @@ export function createProxy({ accessKeys, reportKey, managementKey, basePath = '
       }
       res.end(data);
     } catch (error) {
-      sendError(error instanceof ProxyError ? error : new ProxyError(502, controller.signal.aborted ? 'Upstream timeout or request cancelled' : 'Upstream unavailable'));
+      let message = controller.signal.aborted ? 'Upstream timeout or request cancelled' : 'Upstream unavailable';
+      if (update?.sent && update.upstreamStatus === null) {
+        // AppLovin may have applied an update whose answer never arrived.
+        message += '; the update may have been applied, read the ad unit back before retrying';
+      }
+      sendError(error instanceof ProxyError ? error : new ProxyError(502, message));
     } finally {
       clearTimeout(timer);
       res.off('close', disconnected);
+      if (update) {
+        audit(JSON.stringify({ time: new Date(now()).toISOString(), event: 'ad_unit_update', key: update.key,
+          ad_unit_id: update.adUnitId, app: update.app, status: res.headersSent ? res.statusCode : null,
+          upstream_status: update.upstreamStatus, body_sha256: update.bodySha256 }));
+      }
       if (releaseUserLevelSlot) {
         releaseUserLevelSlot();
       }
@@ -268,6 +324,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       managementKey: process.env.APPLOVIN_MANAGEMENT_KEY,
       basePath: process.env.BASE_PATH || '',
       timeoutMs: Number(process.env.UPSTREAM_TIMEOUT_MS || 30000),
+      updateTimeoutMs: Number(process.env.UPSTREAM_UPDATE_TIMEOUT_MS || 60000),
       maxResponseBytes: Number(process.env.MAX_RESPONSE_BYTES || 128 * 1024 * 1024),
       maxUserLevelBytes: Number(process.env.MAX_USER_LEVEL_BYTES || 32 * 1024 * 1024),
       maxRequestBytes: Number(process.env.MAX_REQUEST_BYTES || 1024 * 1024) });
