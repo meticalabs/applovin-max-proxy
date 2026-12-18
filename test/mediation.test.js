@@ -20,14 +20,21 @@ const json = (value, status = 200, headers = {}) => new Response(typeof value ==
   { status, headers: { 'content-type': 'application/json', ...headers } });
 // A fake AppLovin account with one in-scope and one out-of-scope ad unit.
 const account = { [UNIT]: unit(UNIT, android), [OTHER_UNIT]: unit(OTHER_UNIT, stranger) };
+// AppLovin's list paging: up to `limit` units from `offset`, and every unit without `limit`.
+const pagedList = units => url => {
+  const offset = Number(url.searchParams.get('offset') ?? 0);
+  return json(units.slice(offset, url.searchParams.has('limit') ? offset + Number(url.searchParams.get('limit')) : undefined));
+};
 const defaultHandler = (url, opts) => {
   const id = url.pathname.split('/').pop();
-  if (url.pathname === '/mediation/v1/ad_units') return json(Object.values(account));
-  if (!account[id]) return json({ message: 'Ad unit not found' }, 404);
+  if (url.pathname === '/mediation/v1/ad_units') return pagedList(Object.values(account))(url);
+  if (!account[id]) return json({ message: 'Ad unit does not exist' }, 400);
   if (opts.method === 'POST') return json(account[id]);
   if (url.pathname.startsWith('/mediation/v1/ad_unit_experiment/')) return json({ ad_unit_id: id, experiment: null });
   return json(url.search ? { ...account[id], ad_network_settings: [] } : account[id]);
 };
+const onePage = body => url => json(url.searchParams.get('offset') === '0' ? body : '[]');
+const manyUnits = count => Array.from({ length: count }, (_, i) => unit(`unit${String(i).padStart(8, '0')}`, i % 2 ? stranger : android));
 
 async function fixture(t, { accessKeys = { [KEY]: entry() }, handler = defaultHandler, ...options } = {}) {
   const calls = [];
@@ -49,24 +56,24 @@ test('the ad unit list goes to o.applovin.com with only the Management Key and i
   assert.equal(r.status, 200);
   assert.equal(r.headers.get('x-proxy-error'), null);
   assert.deepEqual((await r.json()).map(u => u.id), [UNIT]);
-  assert.equal(f.calls.length, 1);
+  assert.equal(f.calls.length, 2);
   const [call] = f.calls;
-  assert.equal(call.url.href, 'https://o.applovin.com/mediation/v1/ad_units?fields=ad_network_settings,bid_floors');
+  assert.equal(call.url.href, 'https://o.applovin.com/mediation/v1/ad_units?fields=ad_network_settings,bid_floors&limit=100&offset=0');
   assert.equal(call.method, 'GET');
   assert.deepEqual(call.headers, { 'Api-Key': 'real-management-secret' });
-  assert.equal(r.headers.get('x-ratelimit-remaining'), '999');
+  assert.equal(r.headers.get('x-ratelimit-remaining'), '998');
 });
 
 test('an unfiltered ad unit list is byte-identical; platform is part of the scope', async t => {
   const body = `[ ${JSON.stringify(unit(UNIT, android))} ,\n${JSON.stringify(unit(OTHER_UNIT, ios))} ]`;
-  const both = await fixture(t, { accessKeys: { [KEY]: entry({ apps: [android, ios] }) }, handler: () => json(body) });
+  const both = await fixture(t, { accessKeys: { [KEY]: entry({ apps: [android, ios] }) }, handler: onePage(body) });
   assert.equal(await (await both.send('/mediation/v1/ad_units')).text(), body);
-  const androidOnly = await fixture(t, { handler: () => json(body) });
+  const androidOnly = await fixture(t, { handler: onePage(body) });
   assert.deepEqual((await (await androidOnly.send('/mediation/v1/ad_units')).json()).map(u => u.platform), ['android']);
 });
 
 test('ad units without an app are dropped from the list', async t => {
-  const f = await fixture(t, { handler: () => json([unit(UNIT, android), { id: OTHER_UNIT, platform: 'android' }]) });
+  const f = await fixture(t, { handler: onePage(JSON.stringify([unit(UNIT, android), { id: OTHER_UNIT, platform: 'android' }])) });
   assert.deepEqual((await (await f.send('/mediation/v1/ad_units')).json()).map(u => u.id), [UNIT]);
 });
 
@@ -81,7 +88,71 @@ for (const [label, body] of [['an envelope instead of an array', { results: [] }
 test('query authentication works on mediation routes and the proxy key is never forwarded', async t => {
   const f = await fixture(t);
   assert.equal((await fetch(`${f.base}/mediation/v1/ad_units?api_key=${KEY}&fields=bid_floors`)).status, 200);
-  assert.equal(f.calls[0].url.href, 'https://o.applovin.com/mediation/v1/ad_units?fields=bid_floors');
+  assert.equal(f.calls[0].url.href, 'https://o.applovin.com/mediation/v1/ad_units?fields=bid_floors&limit=100&offset=0');
+});
+
+for (const [count, offsets] of [[0, [0]], [99, [0, 99]], [100, [0, 100]], [250, [0, 100, 200, 250]]]) {
+  test(`a list of ${count} ad units is read until an empty AppLovin page (offsets ${offsets}) and returned as one filtered array`, async t => {
+    const units = manyUnits(count);
+    const f = await fixture(t, { handler: pagedList(units) });
+    const r = await f.send('/mediation/v1/ad_units?fields=bid_floors');
+    assert.equal(r.status, 200);
+    assert.deepEqual(await r.json(), units.filter(u => u.platform === android.platform && u.package_name === android.package_name));
+    assert.deepEqual(f.calls.map(c => c.url.href),
+      offsets.map(offset => `https://o.applovin.com/mediation/v1/ad_units?fields=bid_floors&limit=100&offset=${offset}`));
+    assert.equal(r.headers.get('x-ratelimit-remaining'), String(1000 - offsets.length));
+  });
+}
+
+test('a list of several pages with nothing removed returns the units of every page', async t => {
+  const units = manyUnits(150);
+  const f = await fixture(t, { accessKeys: { [KEY]: entry({ apps: [android, stranger] }) }, handler: pagedList(units) });
+  assert.deepEqual(await (await f.send('/mediation/v1/ad_units')).json(), units);
+});
+
+test('a list that runs out of mediation quota part-way returns 429 and no ad units', async t => {
+  const f = await fixture(t, { accessKeys: { [KEY]: entry({ rate_limits: { mediation: { requests: 2, window_seconds: 60 } } }) },
+    handler: pagedList(manyUnits(250)) });
+  const r = await f.send('/mediation/v1/ad_units');
+  assert.equal(r.status, 429); assert.equal(r.headers.get('x-proxy-error'), '1'); assert.ok(r.headers.get('retry-after'));
+  assert.deepEqual(await r.json(), { error: 'Proxy quota exceeded' });
+  assert.equal(f.calls.length, 2);
+});
+
+test('an AppLovin error on a later page is returned as it is, without the earlier pages', async t => {
+  const list = pagedList(manyUnits(150));
+  const f = await fixture(t, { handler: url => (url.searchParams.get('offset') === '100' ? json({ message: 'server error' }, 500) : list(url)) });
+  const r = await f.send('/mediation/v1/ad_units');
+  assert.equal(r.status, 500); assert.equal(r.headers.get('x-proxy-error'), null);
+  assert.deepEqual(await r.json(), { message: 'server error' });
+});
+
+test('an AppLovin page longer than the requested limit is refused', async t => {
+  const units = manyUnits(150);
+  const f = await fixture(t, { handler: url => json(units.slice(Number(url.searchParams.get('offset') ?? 0))) });
+  const r = await f.send('/mediation/v1/ad_units');
+  assert.equal(r.status, 502); assert.equal(r.headers.get('x-proxy-error'), '1');
+});
+
+test('paging stops at the response limit when AppLovin ignores offset', async t => {
+  const page = JSON.stringify(manyUnits(100));
+  const f = await fixture(t, { maxResponseBytes: 3 * Buffer.byteLength(page), handler: () => json(page) });
+  const r = await f.send('/mediation/v1/ad_units');
+  assert.equal(r.status, 502); assert.equal(r.headers.get('x-proxy-error'), '1');
+  assert.equal(f.calls.length, 4);
+});
+
+test('paging stops at the deadline when AppLovin ignores offset', { timeout: 3000 }, async t => {
+  const page = JSON.stringify(manyUnits(100));
+  const f = await fixture(t, { timeoutMs: 100, handler: async (_url, opts) => {
+    await new Promise(resolve => setTimeout(resolve, 5));
+    opts.signal.throwIfAborted();
+    return json(page);
+  } });
+  const started = Date.now();
+  const r = await f.send('/mediation/v1/ad_units');
+  assert.equal(r.status, 502); assert.match((await r.json()).error, /timeout/);
+  assert.ok(Date.now() - started < 2000);
 });
 
 for (const [label, method, path, endpoints] of [
@@ -121,11 +192,11 @@ for (const [method, path] of [['GET', `/mediation/v1/ad_unit/${OTHER_UNIT}`], ['
   });
 }
 
-test('an unknown ad unit returns AppLovin\'s own 404 without the proxy marker', async t => {
+test('an unknown ad unit returns AppLovin\'s own 400 without the proxy marker', async t => {
   const f = await fixture(t);
   const r = await f.send('/mediation/v1/ad_unit/0000000000000000', { method: 'POST', body: '{"ad_network_settings":[]}' });
-  assert.equal(r.status, 404); assert.equal(r.headers.get('x-proxy-error'), null);
-  assert.deepEqual(await r.json(), { message: 'Ad unit not found' });
+  assert.equal(r.status, 400); assert.equal(r.headers.get('x-proxy-error'), null);
+  assert.deepEqual(await r.json(), { message: 'Ad unit does not exist' });
   assert.equal(f.calls.length, 1);
 });
 
@@ -178,6 +249,7 @@ for (const [label, body, status] of [
     const f = await fixture(t);
     const r = await f.send(`/mediation/v1/ad_unit/${UNIT}`, { method: 'POST', body });
     assert.equal(r.status, status); assert.equal(r.headers.get('x-proxy-error'), '1');
+    assert.doesNotMatch((await r.json()).error, /may have been applied/);
     assert.ok(f.calls.every(c => c.method === 'GET'));
   });
 }
@@ -225,6 +297,24 @@ test('an update has its own deadline and a timeout says to read back before retr
   assert.equal(r.status, 502); assert.match((await r.json()).error, /may have been applied.*read the ad unit back/);
   assert.equal(f.audits[0].upstream_status, null);
 });
+
+const stalledAnswer = opts => new Response(new ReadableStream({ start(stream) {
+  stream.enqueue(new TextEncoder().encode('{"id":'));
+  opts.signal.addEventListener('abort', () => stream.error(new Error('aborted')));
+} }), { status: 200, headers: { 'content-type': 'application/json' } });
+for (const [label, answer, options] of [
+  ['stalls past the deadline', stalledAnswer, { updateTimeoutMs: 100 }],
+  ['exceeds the response limit', () => json({ ...unit(UNIT, android), notes: 'x'.repeat(2000) }), { maxResponseBytes: 1000 }],
+  ['echoes the Management Key', () => json({ message: 'bad key real-management-secret' }), {}],
+  ['is a redirect', () => new Response(null, { status: 302, headers: { location: 'https://example.com/' } }), {}],
+]) {
+  test(`an update whose AppLovin answer ${label} is refused with the read-back warning`, { timeout: 3000 }, async t => {
+    const f = await fixture(t, { ...options, handler: (_url, opts) => (opts.method === 'POST' ? answer(opts) : json(unit(UNIT, android))) });
+    const r = await f.send(`/mediation/v1/ad_unit/${UNIT}`, { method: 'POST', body: '{}' });
+    assert.equal(r.status, 502); assert.equal(r.headers.get('x-proxy-error'), '1');
+    assert.match((await r.json()).error, /may have been applied.*read the ad unit back/);
+  });
+}
 
 test('every update is audited with key label, ad unit, app, statuses and body hash, never the body', async t => {
   const f = await fixture(t, { accessKeys: { [KEY]: entry({ label: 'metica smartfloor', apps: [android] }) } });
@@ -285,13 +375,15 @@ test('a response that echoes the Management Key is refused', async t => {
   assert.equal(r.status, 502); assert.ok(!(await r.text()).includes('real-management-secret'));
 });
 
-test('an ad unit request costs two mediation quota units, the list one', async t => {
-  const f = await fixture(t, { accessKeys: { [KEY]: entry({ rate_limits: { mediation: { requests: 3, window_seconds: 60 } } }) } });
+test('an ad unit request costs two mediation quota units, the list one per AppLovin page', async t => {
+  const f = await fixture(t, { accessKeys: { [KEY]: entry({ rate_limits: { mediation: { requests: 4, window_seconds: 60 } } }) } });
   const first = await f.send(`/mediation/v1/ad_unit/${UNIT}`);
-  assert.equal(first.status, 200); assert.equal(first.headers.get('x-ratelimit-remaining'), '1');
+  assert.equal(first.status, 200); assert.equal(first.headers.get('x-ratelimit-remaining'), '2');
+  const list = await f.send('/mediation/v1/ad_units');
+  assert.equal(list.status, 200); assert.equal(list.headers.get('x-ratelimit-remaining'), '0');
   assert.equal((await f.send(`/mediation/v1/ad_unit/${UNIT}`)).status, 429);
-  assert.equal((await f.send('/mediation/v1/ad_units')).status, 200);
   assert.equal((await f.send('/mediation/v1/ad_units')).status, 429);
+  assert.equal(f.calls.length, 4);
 });
 
 test('mediation and reporting quotas are counted independently', async t => {
@@ -310,5 +402,5 @@ test('mediation and reporting quotas are counted independently', async t => {
 test('a base prefix is stripped and the AppLovin path follows it verbatim', async t => {
   const f = await fixture(t, { basePath: '/max-proxy/v1' });
   assert.equal((await f.send('/max-proxy/v1/mediation/v1/ad_units')).status, 200);
-  assert.equal(f.calls[0].url.href, 'https://o.applovin.com/mediation/v1/ad_units');
+  assert.equal(f.calls[0].url.href, 'https://o.applovin.com/mediation/v1/ad_units?limit=100&offset=0');
 });

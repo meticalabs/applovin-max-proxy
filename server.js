@@ -2,9 +2,10 @@ import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
-import { ProxyError, mediationQuery, mediationRoute, pair, parseTarget, quotaLimiter, reportingQuery,
+import { AD_UNIT_REQUEST_UNITS, ProxyError, mediationQuery, mediationRoute, pair, parseTarget, quotaLimiter, reportingQuery,
   userLevelQuery, validateAccessKeys } from './lib/policy.js';
-import { adUnitOwner, filterAdUnits, verifyAdUnitUpdate, filterResponse, leaksCredential, userLevelCsv, userLevelLink } from './lib/response.js';
+import { adUnitOwner, adUnitPage, filterAdUnits, verifyAdUnitUpdate, filterResponse, leaksCredential, userLevelCsv,
+  userLevelLink } from './lib/response.js';
 export { validateAccessKeys } from './lib/policy.js';
 
 // Reporting operations: GET of the MAX revenue report and of the user-level ad revenue report.
@@ -12,6 +13,8 @@ const UPSTREAM_REPORT = 'https://r.applovin.com/maxReport';
 const UPSTREAM_USER_LEVEL = 'https://r.applovin.com/max/userAdRevenueReport';
 // Ad Unit Management API, authenticated with the Management Key in the Api-Key header.
 const UPSTREAM_MEDIATION = 'https://o.applovin.com';
+// AppLovin warns that the unpaged ad unit list may time out or fail for large accounts.
+const AD_UNIT_PAGE_SIZE = 100;
 // The user-level response from r.applovin.com is a small JSON object holding the download link.
 const USER_LEVEL_LINK_BYTES = 64 * 1024;
 const USER_LEVEL_RETRY_SECONDS = '30';
@@ -117,25 +120,41 @@ export function createProxy({ accessKeys, reportKey, managementKey, basePath = '
 
   async function handleMediation(req, res, { route, permission, clientKey, rawPairs, controller, update }) {
     const search = mediationQuery(rawPairs);
-    // Filtering removes other apps' units from a page, so a native page could come back
-    // short or empty before the list ends. AppLovin documents no paging for this list.
+    // The proxy pages the list itself: filtering removes other apps' units from a page,
+    // so a client's page could come back short or empty before the list ends.
     if (route.list && rawPairs.some(([name]) => name === 'limit' || name === 'offset')) {
       throw new ProxyError(400, 'limit and offset are not supported on the ad unit list');
     }
     const body = req.method === 'POST' ? await readRequest(req, controller.signal) : undefined;
     if (update) update.bodySha256 = body && createHash('sha256').update(body).digest('hex');
     controller.signal.throwIfAborted();
-    // An {id} request makes two AppLovin calls (ownership lookup and the request itself).
-    res.setHeader('X-RateLimit-Remaining', consume(clientKey, permission.limits.mediation, route.list ? 1 : 2));
     const scope = { pairs: permission.pairs };
     if (route.list) {
-      const response = await mediationFetch(route.upstreamPath, search, controller);
-      let data = await readBody(response, controller, maxResponseBytes);
-      if (response.ok) data = filterAdUnits(data, scope);
-      return relay(res, response, data);
+      const units = [];
+      let buffered = 0;
+      let onlyPage = null;
+      for (;;) {
+        // Each page is one AppLovin call and one quota unit. The caller gets nothing before the last page.
+        res.setHeader('X-RateLimit-Remaining', consume(clientKey, permission.limits.mediation));
+        const pageQuery = mediationQuery([...rawPairs, ['limit', String(AD_UNIT_PAGE_SIZE)], ['offset', String(units.length)]]);
+        const response = await mediationFetch(route.upstreamPath, pageQuery, controller);
+        const page = await readBody(response, controller, maxResponseBytes - buffered);
+        if (!response.ok) return relay(res, response, page);
+        buffered += page.length;
+        const pageUnits = adUnitPage(page);
+        if (pageUnits.length > AD_UNIT_PAGE_SIZE) throw new ProxyError(502, 'Upstream ad unit page exceeds the requested limit');
+        // AppLovin's documented end of the list is an empty page, so a short page is not taken as the end.
+        if (!pageUnits.length) {
+          const kept = filterAdUnits(units, scope);
+          return relay(res, response, onlyPage && kept.length === units.length ? onlyPage : Buffer.from(JSON.stringify(kept)));
+        }
+        onlyPage = units.length ? null : page;
+        units.push(...pageUnits);
+      }
     }
+    res.setHeader('X-RateLimit-Remaining', consume(clientKey, permission.limits.mediation, AD_UNIT_REQUEST_UNITS));
     // Resolve the ad unit's owning app and check it before the request itself is sent.
-    // AppLovin's own error for the lookup (e.g. 404 for an unknown unit) is relayed.
+    // AppLovin's own error for the lookup (e.g. 400 for an unknown unit) is relayed.
     const lookup = await mediationFetch(`/mediation/v1/ad_unit/${route.adUnitId}`, '', controller);
     const summary = await readBody(lookup, controller, maxResponseBytes);
     if (!lookup.ok) return relay(res, lookup, summary);
@@ -290,12 +309,14 @@ export function createProxy({ accessKeys, reportKey, managementKey, basePath = '
       }
       res.end(data);
     } catch (error) {
-      let message = controller.signal.aborted ? 'Upstream timeout or request cancelled' : 'Upstream unavailable';
-      if (update?.sent && update.upstreamStatus === null) {
-        // AppLovin may have applied an update whose answer never arrived.
-        message += '; the update may have been applied, read the ad unit back before retrying';
+      let failure = error instanceof ProxyError ? error
+        : new ProxyError(502, controller.signal.aborted ? 'Upstream timeout or request cancelled' : 'Upstream unavailable');
+      if (update?.sent) {
+        // AppLovin may have applied an update whose answer is not passed on.
+        failure = new ProxyError(failure.status, `${failure.message}; the update may have been applied, read the ad unit back before retrying`,
+          failure.headers);
       }
-      sendError(error instanceof ProxyError ? error : new ProxyError(502, message));
+      sendError(failure);
     } finally {
       clearTimeout(timer);
       res.off('close', disconnected);
