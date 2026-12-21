@@ -1,5 +1,5 @@
 {
-  "name": "applovin-reporting-proxy",
+  "name": "applovin-max-proxy",
   "version": "3.1.1",
   "private": true,
   "description": "A scoped AppLovin MAX reporting and ad unit management proxy for Metica SmartFloor",
