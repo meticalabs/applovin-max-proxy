@@ -119,6 +119,9 @@ test('the aggregated CSV as AppLovin now sends it, with Waterfall, is accepted',
   const granted = await fixture(t, { accessKeys: { [KEY]: entry({ user_level_report: settings({ columns: ['Ad Unit ID', 'Waterfall'] }) }) },
     download: () => csvResponse(current) });
   assert.equal(await (await granted.get()).text(), `Ad Unit ID,Waterfall\n${UNIT},Default Waterfall\n`);
+  // A key granted Waterfall fails closed on an older file without that column.
+  const older = await fixture(t, { accessKeys: { [KEY]: entry({ user_level_report: settings({ columns: ['Ad Unit ID', 'Waterfall'] }) }) } });
+  await assertRefused(await older.get(), 502, older.calls, 2);
 });
 
 test('a header-only report is returned as an empty CSV', async t => {
