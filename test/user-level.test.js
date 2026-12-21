@@ -13,6 +13,8 @@ const KEY = 'client-proxy-key-0123456789abcdef';
 const REPORT_ONLY = 'report-only-proxy-key-0123456789abcdef';
 const SECRET = 'real-report-secret';
 const LINK = 'https://applovin-externalreports.s3.amazonaws.com/%2Fmediation_reports/report_date%3D1/user_report.csv?X-Amz-Expires=3599&X-Amz-Signature=fake-signature-0123';
+// The shape AppLovin returns since moving the export bucket to Google Cloud Storage.
+const GCS_LINK = 'https://storage.googleapis.com/applovin-externalreports/mediation_reports/report_date%3D1/user_report.csv?X-Goog-Algorithm=GOOG4-RSA-SHA256&X-Goog-Expires=3600&X-Goog-Signature=fake-signature-0123';
 const HEADER = 'Ad Unit ID,Placement,IDFA,IDFV,User Id,Impressions,Revenue';
 const ZERO_ID = '00000000-0000-0000-0000-000000000000';
 const ROWS = [
@@ -97,6 +99,31 @@ test('returns only approved columns of a validated CSV, built from a fixed upstr
   }
 });
 
+test('a signed Google Cloud Storage link in AppLovin\'s export bucket is downloaded', async t => {
+  const f = await fixture(t, { link: () => linkResponse({ status: 200, ad_revenue_report_url: GCS_LINK }) });
+  const r = await f.get();
+  assert.equal(r.status, 200);
+  const text = await r.text();
+  assert.ok(text.startsWith('Ad Unit ID,Placement,Impressions,Revenue\n') && !text.includes(GCS_LINK));
+  assert.equal(f.calls.length, 2);
+  assert.equal(f.calls[1].url, GCS_LINK);
+  assert.equal(f.calls[1].redirect, 'manual');
+});
+
+test('the aggregated CSV as AppLovin now sends it, with Waterfall, is accepted', async t => {
+  const current = `Ad Unit ID,Waterfall,Placement,IDFA,IDFV,User ID,Revenue,Impressions\n${UNIT},Default Waterfall,level_end,,,test-user-1,0.012345,3\n`;
+  const f = await fixture(t, { download: () => csvResponse(current) });
+  const r = await f.get();
+  assert.equal(r.status, 200);
+  assert.equal(await r.text(), `Ad Unit ID,Placement,Impressions,Revenue\n${UNIT},level_end,3,0.012345\n`);
+  const granted = await fixture(t, { accessKeys: { [KEY]: entry({ user_level_report: settings({ columns: ['Ad Unit ID', 'Waterfall'] }) }) },
+    download: () => csvResponse(current) });
+  assert.equal(await (await granted.get()).text(), `Ad Unit ID,Waterfall\n${UNIT},Default Waterfall\n`);
+  // A key granted Waterfall fails closed on an older file without that column.
+  const older = await fixture(t, { accessKeys: { [KEY]: entry({ user_level_report: settings({ columns: ['Ad Unit ID', 'Waterfall'] }) }) } });
+  await assertRefused(await older.get(), 502, older.calls, 2);
+});
+
 test('a header-only report is returned as an empty CSV', async t => {
   const f = await fixture(t, { download: () => csvResponse(`﻿${HEADER}\r\n`) });
   const r = await f.get();
@@ -149,6 +176,10 @@ for (const [label, link, download, calls] of [
   ['a host with a trailing dot', linkResponse({ status: 200, ad_revenue_report_url: LINK.replace('amazonaws.com/', 'amazonaws.com./') }), '', 1],
   ['a backslash before the host', linkResponse({ status: 200, ad_revenue_report_url: LINK.replace('https://', 'https://example.net\\@') }), '', 1],
   ['a link with credentials', linkResponse({ status: 200, ad_revenue_report_url: LINK.replace('https://', 'https://user:pass@') }), '', 1],
+  ['another Google Cloud Storage bucket', linkResponse({ status: 200, ad_revenue_report_url: GCS_LINK.replace('/applovin-externalreports/', '/other-bucket/') }), '', 1],
+  ['a bucket that only starts with the export bucket name', linkResponse({ status: 200, ad_revenue_report_url: GCS_LINK.replace('/applovin-externalreports/', '/applovin-externalreports-copy/') }), '', 1],
+  ['a dot segment out of the export bucket', linkResponse({ status: 200, ad_revenue_report_url: GCS_LINK.replace('/applovin-externalreports/', '/applovin-externalreports/%2e%2e/other-bucket/') }), '', 1],
+  ['the export bucket as a bare Google host path', linkResponse({ status: 200, ad_revenue_report_url: 'https://storage.googleapis.com/applovin-externalreports' }), '', 1],
   ['a relative link', linkResponse({ status: 200, ad_revenue_report_url: '/user_report.csv' }), '', 1],
   ['an upstream redirect', new Response(null, { status: 302, headers: { location: LINK } }), '', 1],
 ]) test(`user-level report fails closed on ${label}`, async t => {
