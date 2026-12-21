@@ -1,4 +1,4 @@
-# AppLovin MAX Reporting Proxy
+# AppLovin MAX Proxy
 
 Metica SmartFloor needs to read MAX revenue reports for selected apps and, where the partner agrees, to read and update the bid floors of those apps' ad units. This proxy lets a partner provide that access while keeping the AppLovin Report Key and Management Key on their own server.
 
@@ -276,11 +276,11 @@ Responses are buffered before scope and credential checks. A truncated response 
 ## Deploy
 
 ```sh
-docker build -t applovin-reporting-proxy .
+docker build -t applovin-max-proxy .
 docker run --rm -p 127.0.0.1:3000:3000 \
   -e APPLOVIN_REPORT_KEY \
   -v "$PWD/access-keys.json:/app/access-keys.json:ro" \
-  applovin-reporting-proxy
+  applovin-max-proxy
 ```
 
 The container runs as the non-root `node` user. Ensure it can read the mounted configuration. The image contains only runtime source and package metadata; private configs and `.env` files are excluded.
