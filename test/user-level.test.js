@@ -41,7 +41,7 @@ async function fixture(t, { link = () => linkResponse(), download = () => csvRes
   t.after(async () => { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); });
   const base = `http://127.0.0.1:${server.address().port}`;
   const get = (query = 'date=2026-12-01', key = KEY) => fetch(`${base}/max/userAdRevenueReport?${query}`, { headers: { 'Api-Key': key } });
-  return { base, get, calls };
+  return { base, get, calls, server };
 }
 
 async function assertRefused(response, status, calls, expectedCalls) {
@@ -476,4 +476,14 @@ test('a shared key covers every app and platform in one /maxReport request', asy
   const f = await fixture(t, { accessKeys: sharedKey(), link: () => new Response(JSON.stringify({ code: 200, count: 4, results }), { headers: { 'content-type': 'application/json' } }) });
   const r = await fetch(`${f.base}/maxReport?columns=package_name,platform`, { headers: { 'Api-Key': KEY } });
   assert.deepEqual(await r.json(), { code: 200, count: 3, results: [android, ios, other] });
+});
+
+test('a reload from one section to a list takes effect, and an invalid list keeps the previous configuration', async t => {
+  const f = await fixture(t, { download: fileFor(IOS_UNIT) });
+  const iosQuery = 'date=2026-12-01&platform=ios&application=com.example.a';
+  await assertRefused(await f.get(iosQuery), 403, f.calls, 0);
+  f.server.replaceAccessKeys(sharedKey());
+  assert.equal((await f.get(iosQuery)).status, 200);
+  assert.throws(() => f.server.replaceAccessKeys(sharedKey([settings(), settings({ app: ios })])));
+  assert.equal((await f.get(iosQuery)).status, 200);
 });

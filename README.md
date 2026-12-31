@@ -82,7 +82,7 @@ One proxy key can cover every app you choose in the AppLovin account, on both pl
 }
 ```
 
-Each request returns one app. With more than one section, the caller must send both `platform` and `application` (the package name); a request without them returns `400`, and an app without a section `403`. Sections are independent: each has its own ad unit IDs, columns and optional `impression_columns`. An app may appear only once, and an ad unit ID under only one app. Apps in `apps` without a section keep their other grants but have no user-level access.
+Each request returns one app. Request the apps one after another: only one user-level export runs at a time, and a parallel request gets `429` (see below). With more than one section, the caller must send both `platform` and `application` (the package name); a request without them returns `400`, and an app without a section `403`. Sections are independent: each has its own ad unit IDs, columns and optional `impression_columns`. An app may appear only once, and an ad unit ID under only one app. Apps in `apps` without a section keep their other grants but have no user-level access.
 
 The list needs proxy 3.2.0 or later; older versions reject it at startup and at reload. The single-section form keeps working unchanged. Before you add a second app to an existing key, make sure its callers already send `platform` and `application`.
 
