@@ -329,7 +329,11 @@ Put the service behind HTTPS. Keep the Report Key and Management Key in your sec
 npm test
 ```
 
-The offline suite covers the allowed routes, user-level link and file checks, ad unit ownership checks, list filtering, byte-for-byte updates, both authentication methods, exact app-pair isolation, portfolio injection, query validation, native JSON/CSV filtering, rows without app identity, revocation, quotas, error distinction, credential echoes and actual HTTP transport failures. It makes no account changes or external API calls. An optional Node.js 22/24 CI template is in `docs/github-actions-test.yml`.
+The offline suite covers the allowed routes, user-level link and file checks, ad unit ownership checks, list filtering, byte-for-byte updates, both authentication methods, exact app-pair isolation, portfolio injection, query validation, native JSON/CSV filtering, rows without app identity, revocation, quotas, error distinction, credential echoes and actual HTTP transport failures. It makes no account changes or external API calls.
+
+`test/integration.test.js` runs every endpoint end to end: it starts the real `server.js` process with a configuration file and points it at a local mock of AppLovin. The mock's responses are synthetic, so it cannot detect a change on AppLovin's side.
+
+`npm run test:coverage` runs the same suite and fails if line, branch or function coverage of `server.js` and `lib/` is below 80%. It uses Node's built-in coverage, with no dependencies. GitHub Actions (`.github/workflows/test.yml`) runs it on Node.js 22 and 24 for every push to `main` and every pull request to `main`.
 
 To run the opt-in live read checks, inject the Report Key securely (leave `APPLOVIN_MANAGEMENT_KEY` unset) and choose two packages with data under that account on the same platform:
 
