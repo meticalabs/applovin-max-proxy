@@ -30,6 +30,8 @@ function takeUserLevelSlot(res) {
       userLevelExportRunning = false;
     }
   };
+  // Defensive: the caller has just checked that the request is still open.
+  /* node:coverage ignore next 3 */
   if (res.closed) {
     release();
   } else {

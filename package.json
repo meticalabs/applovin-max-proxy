@@ -6,5 +6,5 @@
   "type": "module",
   "license": "MIT",
   "engines": { "node": ">=22" },
-  "scripts": { "start": "node server.js", "test": "node --test", "test:coverage": "node --test --experimental-test-coverage --test-coverage-include=server.js --test-coverage-include=lib/**/*.js --test-coverage-lines=80 --test-coverage-branches=80 --test-coverage-functions=80", "test:live": "node scripts/live-smoke.js" }
+  "scripts": { "start": "node server.js", "test": "node --test", "test:coverage": "node --test --experimental-test-coverage --test-coverage-include=server.js --test-coverage-include=lib/**/*.js --test-coverage-lines=100 --test-coverage-branches=97 --test-coverage-functions=97", "test:live": "node scripts/live-smoke.js" }
 }

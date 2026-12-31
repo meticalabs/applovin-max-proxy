@@ -333,7 +333,7 @@ The offline suite covers the allowed routes, user-level link and file checks, ad
 
 `test/integration.test.js` runs every endpoint end to end: it starts the real `server.js` process with a configuration file and points it at a local mock of AppLovin. The mock's responses are synthetic, so it cannot detect a change on AppLovin's side.
 
-`npm run test:coverage` runs the same suite and fails if line, branch or function coverage of `server.js` and `lib/` is below 80%. It uses Node's built-in coverage, with no dependencies. GitHub Actions (`.github/workflows/test.yml`) runs it on Node.js 22 and 24 for every push to `main` and every pull request to `main`.
+`npm run test:coverage` runs the same suite and fails if `server.js` and `lib/` fall below 100% line, 97% branch or 97% function coverage, so new code needs tests. Raise the branch and function thresholds in `package.json` when coverage improves; do not lower them to merge untested code. A new file is counted only once a test loads it. It uses Node's built-in coverage, with no dependencies. GitHub Actions (`.github/workflows/test.yml`) runs it on Node.js 22 and 24 for every push to `main` and every pull request to `main`.
 
 To run the opt-in live read checks, inject the Report Key securely (leave `APPLOVIN_MANAGEMENT_KEY` unset) and choose two packages with data under that account on the same platform:
 
