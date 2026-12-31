@@ -41,7 +41,7 @@ async function fixture(t, { link = () => linkResponse(), download = () => csvRes
   t.after(async () => { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); });
   const base = `http://127.0.0.1:${server.address().port}`;
   const get = (query = 'date=2026-12-01', key = KEY) => fetch(`${base}/max/userAdRevenueReport?${query}`, { headers: { 'Api-Key': key } });
-  return { base, get, calls };
+  return { base, get, calls, server };
 }
 
 async function assertRefused(response, status, calls, expectedCalls) {
@@ -406,4 +406,84 @@ for (const [label, body, columns] of [
 test('an impression file is refused as an aggregated report', async t => {
   const f = await fixture(t, { accessKeys: impressionKey(), download: () => csvResponse(impressionCsv()) });
   await assertRefused(await f.get(), 502, f.calls, 2);
+});
+
+// One key for several apps: user_level_report as a list with one section per app pair.
+const other = { platform: 'android', package_name: 'com.example.b' };
+const IOS_UNIT = 'dddddddddddddddd';
+const OTHER_UNIT = 'eeeeeeeeeeeeeeee';
+const sections = () => [
+  settings(),
+  { app: ios, ad_unit_ids: [IOS_UNIT], columns: ['Ad Unit ID', 'Revenue'], impression_columns: ['Ad Unit ID', 'Country'] },
+  { app: other, ad_unit_ids: [OTHER_UNIT], columns: ['Ad Unit ID', 'Impressions'] },
+];
+const sharedKey = (list = sections()) => ({ [KEY]: entry({ apps: [android, ios, other], user_level_report: list }) });
+const fileFor = unit => () => csvResponse(`${HEADER}\n${unit},x,,,test-user-1,2,0.5\n`);
+
+for (const [label, list] of [
+  ['an empty list', []],
+  ['the same app twice', [settings({ ad_unit_ids: [UNIT] }), settings({ ad_unit_ids: [UNIT_2] })]],
+  ['an ad unit under two apps', [settings(), settings({ app: ios, ad_unit_ids: [UNIT] })]],
+  ['an app the key does not cover', [settings(), settings({ app: { platform: 'ios', package_name: 'com.example.b' }, ad_unit_ids: [IOS_UNIT] })]],
+  ['an invalid later section', [settings(), settings({ app: ios, ad_unit_ids: [] })]],
+  ['a nested list', [sections()]], ['a null section', [settings(), null]],
+]) test(`configuration rejects a user-level list with ${label}`, () => {
+  assert.throws(() => validateAccessKeys(sharedKey(list)));
+});
+
+for (const [app, unit, body] of [
+  [android, UNIT, `Ad Unit ID,Placement,Impressions,Revenue\n${UNIT},x,2,0.5\n`],
+  [ios, IOS_UNIT, `Ad Unit ID,Revenue\n${IOS_UNIT},0.5\n`],
+  [other, OTHER_UNIT, `Ad Unit ID,Impressions\n${OTHER_UNIT},2\n`],
+]) test(`one key returns ${app.platform} ${app.package_name} with that app's own columns`, async t => {
+  const f = await fixture(t, { accessKeys: sharedKey(), download: fileFor(unit) });
+  const r = await f.get(`date=2026-12-01&platform=${app.platform}&application=${app.package_name}`);
+  assert.equal(r.status, 200);
+  assert.equal(await r.text(), body);
+  assert.equal(f.calls[0].url, `https://r.applovin.com/max/userAdRevenueReport?date=2026-12-01&platform=${app.platform}&application=${app.package_name}&aggregated=true&api_key=${SECRET}`);
+});
+
+for (const [query, status] of [
+  ['date=2026-12-01', 400], ['date=2026-12-01&platform=ios', 400], ['date=2026-12-01&application=com.example.b', 400],
+  ['date=2026-12-01&platform=ios&application=com.example.b', 403], ['date=2026-12-01&platform=iOS&application=com.example.a', 403],
+  ['date=2026-12-01&platform=android&application=com.example.a&aggregated=false', 403],
+  ['date=2026-12-01&platform=android&application=com.example.b&aggregated=false', 403],
+]) test(`shared key request "${query}" returns ${status} without an upstream call`, async t => {
+  const f = await fixture(t, { accessKeys: sharedKey() });
+  await assertRefused(await f.get(query), status, f.calls, 0);
+});
+
+test('a shared key refuses a file with an ad unit approved only for another of its apps', async t => {
+  const f = await fixture(t, { accessKeys: sharedKey(), download: fileFor(UNIT) });
+  await assertRefused(await f.get('date=2026-12-01&platform=ios&application=com.example.a'), 502, f.calls, 2);
+});
+
+test('impression access of one app in a shared key uses that app\'s impression columns', async t => {
+  const row = IMPRESSION_ROWS[0].replace(UNIT, IOS_UNIT);
+  const f = await fixture(t, { accessKeys: sharedKey(), download: () => csvResponse(impressionCsv(IMPRESSION_HEADER, [row])) });
+  const r = await f.get('date=2026-12-01&platform=ios&application=com.example.a&aggregated=false');
+  assert.equal(r.status, 200);
+  assert.equal(await r.text(), `Ad Unit ID,Country\n${IOS_UNIT},gb\n`);
+});
+
+test('a list with one section needs no platform or application', async t => {
+  const f = await fixture(t, { accessKeys: sharedKey([settings()]) });
+  assert.equal((await f.get()).status, 200);
+});
+
+test('a shared key covers every app and platform in one /maxReport request', async t => {
+  const results = [android, ios, other, { platform: 'ios', package_name: 'com.example.b' }];
+  const f = await fixture(t, { accessKeys: sharedKey(), link: () => new Response(JSON.stringify({ code: 200, count: 4, results }), { headers: { 'content-type': 'application/json' } }) });
+  const r = await fetch(`${f.base}/maxReport?columns=package_name,platform`, { headers: { 'Api-Key': KEY } });
+  assert.deepEqual(await r.json(), { code: 200, count: 3, results: [android, ios, other] });
+});
+
+test('a reload from one section to a list takes effect, and an invalid list keeps the previous configuration', async t => {
+  const f = await fixture(t, { download: fileFor(IOS_UNIT) });
+  const iosQuery = 'date=2026-12-01&platform=ios&application=com.example.a';
+  await assertRefused(await f.get(iosQuery), 403, f.calls, 0);
+  f.server.replaceAccessKeys(sharedKey());
+  assert.equal((await f.get(iosQuery)).status, 200);
+  assert.throws(() => f.server.replaceAccessKeys(sharedKey([settings(), settings({ app: ios })])));
+  assert.equal((await f.get(iosQuery)).status, 200);
 });

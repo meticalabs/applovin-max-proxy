@@ -1,10 +1,10 @@
 {
   "name": "applovin-max-proxy",
-  "version": "3.1.1",
+  "version": "3.2.0",
   "private": true,
   "description": "A scoped AppLovin MAX reporting and ad unit management proxy for Metica SmartFloor",
   "type": "module",
   "license": "MIT",
   "engines": { "node": ">=22" },
-  "scripts": { "start": "node server.js", "test": "node --test", "test:live": "node scripts/live-smoke.js" }
+  "scripts": { "start": "node server.js", "test": "node --test", "test:coverage": "node --test --experimental-test-coverage --test-coverage-include=server.js --test-coverage-include=lib/**/*.js --test-coverage-lines=100 --test-coverage-branches=97 --test-coverage-functions=97", "test:live": "node scripts/live-smoke.js" }
 }

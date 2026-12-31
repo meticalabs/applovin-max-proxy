@@ -30,6 +30,8 @@ function takeUserLevelSlot(res) {
       userLevelExportRunning = false;
     }
   };
+  // Defensive: the caller has just checked that the request is still open.
+  /* node:coverage ignore next 3 */
   if (res.closed) {
     release();
   } else {
@@ -229,7 +231,7 @@ export function createProxy({ accessKeys, reportKey, managementKey, basePath = '
       }
 
       if (path === '/max/userAdRevenueReport') {
-        const { search, impressions } = userLevelQuery(permission.userLevel, query);
+        const { settings, search, impressions } = userLevelQuery(permission.userLevel, query);
         controller.signal.throwIfAborted();
         if (userLevelExportRunning) {
           throw new ProxyError(429, 'A user-level export is already running', { 'Retry-After': USER_LEVEL_RETRY_SECONDS });
@@ -260,7 +262,7 @@ export function createProxy({ accessKeys, reportKey, managementKey, basePath = '
         if (download.status !== 200) {
           throw new ProxyError(502, 'User-level report download failed');
         }
-        const data = userLevelCsv(csv, permission.userLevel, impressions);
+        const data = userLevelCsv(csv, settings, impressions);
         if (leaksCredential(data.toString('utf8'), [...secrets, link])) {
           throw new ProxyError(502, 'Upstream response contained a protected credential');
         }
